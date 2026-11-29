@@ -524,11 +524,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (e) {
             // ignore
         }
-        if (!document.execCommand('insertHTML', false, html)) {
-            insertPlain(String(html).replace(/<[^>]+>/g, ''));
-            return false;
-        }
-        return true;
+        return !!document.execCommand('insertHTML', false, html);
     }
 
     function runFormatCommand(cmd, level) {
@@ -739,7 +735,11 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         const html = '<span style="font-size: ' + sizePx + 'px" data-backlog-size="' + sizePx + '">'
             + escapeHtml(selected) + '</span>';
-        insertHtml(html);
+        if (!insertHtml(html)) {
+            insertPlain(selected);
+            showStatus('文字サイズの適用に失敗しました。', 'error');
+            return;
+        }
         lastAppliedSize = String(sizePx);
         showStatus(`文字サイズ ${sizePx}px を適用しました（Backlog専用）。`, 'success');
     }
@@ -790,7 +790,10 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (err) {
             document.execCommand('styleWithCSS', false, true);
             if (!document.execCommand('foreColor', false, hex)) {
-                insertHtml('<span style="color: ' + hex + '">' + escapeHtml(selected) + '</span>');
+                if (!insertHtml('<span style="color: ' + hex + '">' + escapeHtml(selected) + '</span>')) {
+                    showStatus('文字色の適用に失敗しました。', 'error');
+                    return;
+                }
             }
             lastAppliedColor = hex;
             showStatus('文字色を適用しました（Backlog専用）。', 'success');
