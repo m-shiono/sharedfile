@@ -30,8 +30,46 @@
         return m ? m[1] : null;
     }
 
+    /** 要素より前の textContent 出現回数（同一文字列の何番目かを特定する） */
+    function occurrenceIndexBefore(root, el, text) {
+        if (!text) return 0;
+        let count = 0;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+        while (walker.nextNode()) {
+            const node = walker.currentNode;
+            if (el.contains(node)) break;
+            const value = node.nodeValue || '';
+            let from = 0;
+            while (from <= value.length) {
+                const idx = value.indexOf(text, from);
+                if (idx < 0) break;
+                count += 1;
+                from = idx + text.length;
+            }
+        }
+        return count;
+    }
+
+    /** occurrenceIndex 番目の text を wrap で置換（マーカー内の同一テキストも出現として数える） */
+    function wrapNthOccurrence(source, text, occurrenceIndex, wrap) {
+        if (!text) return source;
+        let from = 0;
+        let seen = 0;
+        while (from <= source.length) {
+            const idx = source.indexOf(text, from);
+            if (idx < 0) return source;
+            if (seen === occurrenceIndex) {
+                return source.slice(0, idx) + wrap(text) + source.slice(idx + text.length);
+            }
+            seen += 1;
+            from = idx + text.length;
+        }
+        return source;
+    }
+
     /**
      * getMarkdown() が落とす色・下線・サイズを getHTML() から補完
+     * 同一文字列の複数出現は HTML 上の出現順で対応付ける
      */
     function enrichMarkdownFromHtml(markdown, html) {
         if (!html) return markdown || '';
@@ -42,37 +80,51 @@
         try {
             const doc = document.createElement('div');
             doc.innerHTML = html;
+            const decorations = [];
 
-            // 色
-            if (!/{{color:|<span[^>]*style=["'][^"']*color:/i.test(result)) {
-                doc.querySelectorAll('span[style*="color"], font[color]').forEach((el) => {
-                    const text = el.textContent;
-                    if (!text || !result.includes(text)) return;
-                    const color = cssColorToHex(el.style.color || el.getAttribute('color'));
-                    result = result.replace(text, `{{color:${color}}}${text}{{/color}}`);
+            doc.querySelectorAll('span[style*="color"], font[color]').forEach((el) => {
+                if (el.querySelector('span[style*="color"], font[color]')) return;
+                const text = el.textContent;
+                if (!text) return;
+                const color = cssColorToHex(el.style.color || el.getAttribute('color'));
+                if (!color) return;
+                decorations.push({
+                    text,
+                    occurrenceIndex: occurrenceIndexBefore(doc, el, text),
+                    apply: (t) => `{{color:${color}}}${t}{{/color}}`
                 });
-            }
+            });
 
-            // 下線
-            if (!/<u>|{{u}}/i.test(result)) {
-                doc.querySelectorAll('u').forEach((el) => {
-                    const text = el.textContent;
-                    if (!text || !result.includes(text)) return;
-                    result = result.replace(text, `<u>${text}</u>`);
+            doc.querySelectorAll('u').forEach((el) => {
+                if (el.querySelector('u')) return;
+                const text = el.textContent;
+                if (!text) return;
+                decorations.push({
+                    text,
+                    occurrenceIndex: occurrenceIndexBefore(doc, el, text),
+                    apply: (t) => `<u>${t}</u>`
                 });
-            }
+            });
 
-            // サイズ
-            if (!/{{size:|<span[^>]*style=["'][^"']*font-size:/i.test(result)) {
-                doc.querySelectorAll('span[style*="font-size"], span[data-backlog-size]').forEach((el) => {
-                    const text = el.textContent;
-                    if (!text || !result.includes(text)) return;
-                    const size = el.getAttribute('data-backlog-size')
-                        || parseFontSizePx(el.style.fontSize);
-                    if (!size) return;
-                    result = result.replace(text, `{{size:${size}}}${text}{{/size}}`);
+            doc.querySelectorAll('span[style*="font-size"], span[data-backlog-size]').forEach((el) => {
+                if (el.querySelector('span[style*="font-size"], span[data-backlog-size]')) return;
+                const text = el.textContent;
+                if (!text) return;
+                const size = el.getAttribute('data-backlog-size')
+                    || parseFontSizePx(el.style.fontSize);
+                if (!size) return;
+                decorations.push({
+                    text,
+                    occurrenceIndex: occurrenceIndexBefore(doc, el, text),
+                    apply: (t) => `{{size:${size}}}${t}{{/size}}`
                 });
-            }
+            });
+
+            // 長いテキストから適用し、部分文字列の誤爆を減らす
+            decorations.sort((a, b) => b.text.length - a.text.length || a.occurrenceIndex - b.occurrenceIndex);
+            decorations.forEach((deco) => {
+                result = wrapNthOccurrence(result, deco.text, deco.occurrenceIndex, deco.apply);
+            });
         } catch (e) {
             return markdown || '';
         }
@@ -113,12 +165,15 @@
     }
 
     function convertColorSpansHtmlToBacklog(text) {
-        return text.replace(
-            /<span([^>]*)>([\s\S]*?)<\/span>/gi,
-            (full, attrs, inner) => {
+        // 入れ子は内側から（タグを含まない span を繰り返し処理）
+        let prev;
+        do {
+            prev = text;
+            text = text.replace(/<span([^>]*)>([^<]*)<\/span>/gi, (full, attrs, inner) => {
                 const colorMatch = attrs.match(/color:\s*([^;"'\s]+)/i);
                 const sizeMatch = attrs.match(/font-size:\s*([^;"'\s]+)/i)
                     || attrs.match(/data-backlog-size=["']?(\d+)/i);
+                if (!colorMatch && !sizeMatch) return full;
                 let out = inner;
                 if (sizeMatch) {
                     const size = parseFontSizePx(sizeMatch[1]);
@@ -127,10 +182,10 @@
                 if (colorMatch) {
                     out = `&color(${cssColorToHex(colorMatch[1])}) { ${out} }`;
                 }
-                if (!colorMatch && !sizeMatch) return full;
                 return out;
-            }
-        );
+            });
+        } while (text !== prev);
+        return text;
     }
 
     function convertUnderlineHtmlToBacklog(text) {
@@ -202,11 +257,19 @@
             return `\u0000CODE${i}\u0000`;
         });
 
-        // URLリンク [label](url) → [[label>url]]
-        text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '[[$1>$2]]');
+        // 画像は対象外のため変換せず退避
+        const images = [];
+        text = text.replace(/!\[([^\]]*)\]\(([^)]*)\)/g, (_, alt, url) => {
+            const i = images.length;
+            images.push(`![${alt}](${url})`);
+            return `\u0000IMG${i}\u0000`;
+        });
+
+        // URLリンク [label](url) → [[label>url]]（URL 内の括弧に対応）
+        text = text.replace(/\[([^\]]+)\]\(((?:[^()]|\([^)]*\))*)\)/g, '[[$1>$2]]');
         // 自動リンク <http...> → [[url]]
         text = text.replace(/<(https?:\/\/[^>]+)>/g, '[[$1]]');
-        // Wikiリンク [[PageName]] はそのまま残す
+        // Wikiリンク [[PageName]] / [[表示>ページ]] はそのまま残す
 
         text = text.replace(/\*\*(.+?)\*\*/g, "''$1''");
         text = text.replace(/__(.+?)__/g, "''$1''");
@@ -216,6 +279,7 @@
 
         text = text.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => `{code}${codeSpans[Number(i)]}{code}`);
         text = text.replace(/\u0000U(\d+)\u0000/g, (_, i) => `___${underlines[Number(i)]}___`);
+        text = text.replace(/\u0000IMG(\d+)\u0000/g, (_, i) => images[Number(i)]);
 
         return text;
     }
@@ -233,8 +297,13 @@
             return `\u0000CODE${i}\u0000`;
         });
 
-        // URL付きリンク
-        text = text.replace(/\[\[([^\]>]+)>([^\]]+)\]\]/g, '[$1]($2)');
+        // URL付きリンクのみ MD リンクへ。Wiki の [[表示>ページ名]] はそのまま残す
+        text = text.replace(/\[\[([^\]>]+)>([^\]]+)\]\]/g, (_, label, target) => {
+            if (/^(https?:\/\/|mailto:)/i.test(target.trim())) {
+                return `[${label}](${target})`;
+            }
+            return `[[${label}>${target}]]`;
+        });
         // URLのみ
         text = text.replace(/\[\[(https?:\/\/[^\]]+)\]\]/g, '<$1>');
         // Wikiページ名 [[PageName]] はそのまま残す

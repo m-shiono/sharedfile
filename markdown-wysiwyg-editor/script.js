@@ -508,6 +508,29 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    function escapeHtml(text) {
+        return String(text)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    /** HTML を選択範囲へ挿入（replaceSelection はタグをエスケープするため使わない） */
+    function insertHtml(html) {
+        focusEditor();
+        try {
+            document.execCommand('styleWithCSS', false, true);
+        } catch (e) {
+            // ignore
+        }
+        if (!document.execCommand('insertHTML', false, html)) {
+            insertPlain(String(html).replace(/<[^>]+>/g, ''));
+            return false;
+        }
+        return true;
+    }
+
     function runFormatCommand(cmd, level) {
         focusEditor();
 
@@ -562,11 +585,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 execSafe('hr');
                 break;
             case 'br':
-                // Markdown: 行末2スペース+改行 / HTML br。表示は br
+                // Toast WW では insertHTML('<br>') / replaceSelection('<br>') が壊れるため改行文字を挿入
+                focusEditor();
                 try {
-                    editor.replaceSelection('<br>');
+                    editor.insertText('\n');
                 } catch (e) {
-                    document.execCommand('insertHTML', false, '<br>');
+                    if (!document.execCommand('insertLineBreak')) {
+                        insertPlain('\n');
+                    }
                 }
                 break;
             case 'codeblock':
@@ -681,35 +707,27 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function toggleUnderline() {
         focusEditor();
-        const selected = editor.getSelectedText();
+        const selected = editor.getSelectedText() || (window.getSelection() && window.getSelection().toString()) || '';
         if (!selected) {
             showStatus('下線を付ける文字を選択してください。', 'error');
             return;
         }
         if (isInTag(['u'])) {
-            try {
-                editor.replaceSelection(selected);
-            } catch (e) {
-                document.execCommand('underline'); // toggle off
+            if (!document.execCommand('underline')) {
+                insertHtml(escapeHtml(selected));
             }
             showStatus('下線を解除しました。', 'success');
             return;
         }
-        // トグル: execCommand が使えればそちら
-        const ok = document.execCommand('underline');
-        if (!ok) {
-            try {
-                editor.replaceSelection('<u>' + selected + '</u>');
-            } catch (e) {
-                document.execCommand('insertHTML', false, '<u>' + selected + '</u>');
-            }
+        if (!document.execCommand('underline')) {
+            insertHtml('<u>' + escapeHtml(selected) + '</u>');
         }
         showStatus('下線を適用しました（Backlog専用）。', 'success');
     }
 
     function applyFontSize(sizePx) {
         focusEditor();
-        const selected = editor.getSelectedText();
+        const selected = editor.getSelectedText() || (window.getSelection() && window.getSelection().toString()) || '';
         if (!selected) {
             showStatus('サイズを変える文字を選択してください。', 'error');
             return;
@@ -719,12 +737,9 @@ document.addEventListener('DOMContentLoaded', () => {
             removeFontSize();
             return;
         }
-        const html = `<span style="font-size: ${sizePx}px" data-backlog-size="${sizePx}">${selected}</span>`;
-        try {
-            editor.replaceSelection(html);
-        } catch (e) {
-            document.execCommand('insertHTML', false, html);
-        }
+        const html = '<span style="font-size: ' + sizePx + 'px" data-backlog-size="' + sizePx + '">'
+            + escapeHtml(selected) + '</span>';
+        insertHtml(html);
         lastAppliedSize = String(sizePx);
         showStatus(`文字サイズ ${sizePx}px を適用しました（Backlog専用）。`, 'success');
     }
@@ -762,7 +777,8 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        if (!editor.getSelectedText()) {
+        const selected = editor.getSelectedText() || (window.getSelection() && window.getSelection().toString()) || '';
+        if (!selected) {
             showStatus('色を付ける文字を選択してください。', 'error');
             return;
         }
@@ -773,7 +789,9 @@ document.addEventListener('DOMContentLoaded', () => {
             showStatus('文字色を適用しました（Backlog専用）。', 'success');
         } catch (err) {
             document.execCommand('styleWithCSS', false, true);
-            document.execCommand('foreColor', false, hex);
+            if (!document.execCommand('foreColor', false, hex)) {
+                insertHtml('<span style="color: ' + hex + '">' + escapeHtml(selected) + '</span>');
+            }
             lastAppliedColor = hex;
             showStatus('文字色を適用しました（Backlog専用）。', 'success');
         }
@@ -819,13 +837,19 @@ document.addEventListener('DOMContentLoaded', () => {
             case 'wikiLink': {
                 const name = window.prompt('Wikiページ名を入力してください', '');
                 if (!name) return;
-                const selected = editor.getSelectedText();
-                const label = selected || name;
-                // ページ名のみの Wiki リンク（URL付きは汎用リンクを使う）
-                if (selected && selected !== name) {
-                    insertPlain('[[' + name + ']]');
+                const selected = editor.getSelectedText() || '';
+                // 選択テキストがある場合は Backlog の [[表示名>ページ名]]
+                const wiki = (selected && selected !== name)
+                    ? ('[[' + selected + '>' + name + ']]')
+                    : ('[[' + (selected || name) + ']]');
+                if (selected) {
+                    try {
+                        editor.replaceSelection(wiki);
+                    } catch (e) {
+                        insertPlain(wiki);
+                    }
                 } else {
-                    insertPlain('[[' + label + ']]');
+                    insertPlain(wiki);
                 }
                 showStatus('Wikiリンクを挿入しました。', 'success');
                 break;
@@ -920,6 +944,14 @@ document.addEventListener('DOMContentLoaded', () => {
         lastAppliedSize = null;
         showStatus('クリアしました。', 'success');
     }
+
+    // ツールバー操作で選択が消えないよう mousedown を抑止
+    document.querySelectorAll('.custom-toolbar button, .custom-toolbar .tb-color, .custom-toolbar label').forEach((el) => {
+        el.addEventListener('mousedown', (e) => {
+            if (e.target && e.target.closest('input')) return;
+            e.preventDefault();
+        });
+    });
 
     document.getElementById('general-toolbar').addEventListener('click', (e) => {
         const btn = e.target.closest('[data-cmd]');
